@@ -284,6 +284,332 @@
 </main>
 
 <script>
+/* ------------------------------------------------------------------
+   Client-side game engine (ported from the original PHP backend).
+   Exposes window.GlicoEngine.handle(action, body), returning the same
+   state objects the old ?action=... endpoints returned. All state
+   lives in this browser tab; nothing is sent to a server.
+   ------------------------------------------------------------------ */
+(function () {
+  'use strict';
+
+  var GOAL = 50;
+  var MINES_PER_PLAYER = 3;
+  var MINE_PENALTY = 10;
+  var SCANS = 2;
+  var HANDS = {
+    1: {jp: 'グー',   word: 'グリコ',       steps: 3, chars: ['グ','リ','コ']},
+    2: {jp: 'チョキ', word: 'チョコレイト', steps: 6, chars: ['チ','ヨ','コ','レ','イ','ト']},
+    3: {jp: 'パー',   word: 'パイナツプル', steps: 6, chars: ['パ','イ','ナ','ツ','プ','ル']}
+  };
+
+  var G = null; // current game (was $_SESSION['g'])
+
+  function randInt(min, max) { return min + Math.floor(Math.random() * (max - min + 1)); }
+
+  function beats(a, b) { return (((a - b + 3) % 3) === 2); } // 1>2, 2>3, 3>1
+
+  function landingProbabilities() {
+    var h = new Array(GOAL + 1).fill(0);
+    h[0] = 1.0;
+    for (var s = 1; s <= GOAL; s++) {
+      var p = 0.0;
+      if (s >= 3) p += h[s - 3] / 3.0;
+      if (s >= 6) p += h[s - 6] * 2.0 / 3.0;
+      h[s] = p;
+    }
+    return h;
+  }
+
+  // weights: Map<int, number>
+  function weightedPick(weights) {
+    var total = 0, k, w, entry;
+    for (w of weights.values()) total += w;
+    if (total <= 0) {
+      var keys = Array.from(weights.keys());
+      return keys[Math.floor(Math.random() * keys.length)];
+    }
+    var r = randInt(0, 1000000) / 1000000 * total;
+    for (entry of weights) {
+      k = entry[0]; w = entry[1];
+      r -= w;
+      if (r <= 0 && w > 0) return k;
+    }
+    var last;
+    for (k of weights.keys()) last = k;
+    return last;
+  }
+
+  function shuffle(a) {
+    for (var i = a.length - 1; i > 0; i--) {
+      var j = Math.floor(Math.random() * (i + 1));
+      var tmp = a[i]; a[i] = a[j]; a[j] = tmp;
+    }
+    return a;
+  }
+
+  function cpuPickMines(ai) {
+    var pool = [], s, mines = [];
+    for (s = 1; s <= GOAL - 1; s++) pool.push(s);
+    if (ai !== 'smart') {
+      shuffle(pool);
+      mines = pool.slice(0, MINES_PER_PLAYER);
+      mines.sort(function (x, y) { return x - y; });
+      return mines;
+    }
+    var h = landingProbabilities();
+    var weights = new Map();
+    for (s = 1; s <= GOAL - 1; s++) weights.set(s, h[s] * h[s] + 0.0005);
+    for (var n = 0; n < MINES_PER_PLAYER; n++) {
+      var pick = weightedPick(weights);
+      mines.push(pick);
+      for (var d = -2; d <= 2; d++) weights.delete(pick + d); // spread
+      if (weights.size === 0) break;
+    }
+    while (mines.length < MINES_PER_PLAYER) { // safety net
+      var x = randInt(1, GOAL - 1);
+      if (mines.indexOf(x) === -1) mines.push(x);
+    }
+    mines.sort(function (a, b) { return a - b; });
+    return mines;
+  }
+
+  function predictHuman(hist) {
+    var p = {1: 1.0, 2: 1.0, 3: 1.0};
+    var n = hist.length, w = 1.0, i;
+    for (i = n - 1; i >= 0; i--) { p[hist[i]] += w; w *= 0.85; }
+    if (n >= 3) {
+      var last = hist[n - 1];
+      for (i = 0; i < n - 1; i++) if (hist[i] === last) p[hist[i + 1]] += 1.5;
+    }
+    var sum = p[1] + p[2] + p[3];
+    p[1] /= sum; p[2] /= sum; p[3] /= sum;
+    return p;
+  }
+
+  function cpuRisk(g, s) {
+    if (s >= GOAL || g.cpuSafe.indexOf(s) !== -1) return 0.0;
+    var remaining = g.yourMines.length;
+    if (remaining === 0) return 0.0;
+    var total = 0.0;
+    for (var i = 1; i < GOAL; i++) {
+      if (g.cpuSafe.indexOf(i) === -1) total += (i % 3 === 0) ? 2.0 : 1.0;
+    }
+    var w = (s % 3 === 0) ? 2.0 : 1.0;
+    return Math.min(1.0, remaining * w / Math.max(total, 0.0001));
+  }
+
+  function cpuChooseHand(g) {
+    if ((g.ai || 'smart') !== 'smart') return randInt(1, 3);
+    var p = predictHuman(g.hist);
+    var ev = {};
+    for (var h = 1; h <= 3; h++) {
+      var e = 0.0, hd = HANDS[h];
+      for (var k = 1; k <= 3; k++) {
+        if (h === k) continue;
+        var kd = HANDS[k], land, v;
+        if (beats(h, k)) {                 // CPU would climb
+          land = g.cpu + hd.steps;
+          v = (land >= GOAL) ? 60.0 : hd.steps - MINE_PENALTY * cpuRisk(g, land);
+          e += p[k] * v;
+        } else {                           // human would climb (CPU knows its own mines)
+          land = g.you + kd.steps;
+          v = (land >= GOAL) ? 60.0 : kd.steps - (g.cpuMines.indexOf(land) !== -1 ? MINE_PENALTY : 0.0);
+          e -= p[k] * v;
+        }
+      }
+      ev[h] = e;
+    }
+    var max = Math.max(ev[1], ev[2], ev[3]);
+    var weights = new Map();
+    for (h = 1; h <= 3; h++) weights.set(h, Math.exp((ev[h] - max) / 2.0)); // softmax, temp 2
+    return weightedPick(weights);
+  }
+
+  function scoreOf(s) {
+    var win = s.winner === 'you';
+    var parts = {
+      climb:  s.you * 10,
+      win:    win ? 1000 : 0,
+      hits:   s.hitsDealt * 300,
+      combo:  s.bestStreak * 50,
+      frugal: win ? s.scans * 100 : 0,
+      hurt:   -s.hitsTaken * 100
+    };
+    var total = Math.max(0, Math.trunc(parts.climb + parts.win + parts.hits + parts.combo + parts.frugal + parts.hurt));
+    var rank;
+    if (!win) rank = 'D';
+    else if (total >= 2400) rank = 'S';
+    else if (total >= 2000) rank = 'A';
+    else if (total >= 1700) rank = 'B';
+    else rank = 'C';
+    return {score: total, parts: parts, rank: rank};
+  }
+
+  function advance(pos, steps, enemyMines, booms) {
+    var landed = pos + steps;
+    if (landed >= GOAL) return {pos: GOAL, landed: GOAL, boom: false};
+    var i = enemyMines.indexOf(landed);
+    if (i === -1) return {pos: landed, landed: landed, boom: false};
+    enemyMines.splice(i, 1);
+    booms.push(landed);
+    var nw = Math.max(0, landed - MINE_PENALTY);
+    return {pos: nw, landed: landed, boom: true};
+  }
+
+  function publicState(events, round) {
+    events = events || [];
+    if (G === null) {
+      return {phase: 'setup', goal: GOAL, minesPerPlayer: MINES_PER_PLAYER,
+              penalty: MINE_PENALTY, maxScans: SCANS, events: events};
+    }
+    var over = G.winner !== null;
+    var scanMines = [], scanSafe = [], step;
+    for (step in G.scanned) {
+      if (!Object.prototype.hasOwnProperty.call(G.scanned, step)) continue;
+      var sNum = parseInt(step, 10);
+      if (G.scanned[step]) {
+        if (G.cpuMines.indexOf(sNum) !== -1) scanMines.push(sNum); // consumed mines drop out
+      } else {
+        scanSafe.push(sNum);
+      }
+    }
+    var out = {
+      phase: over ? 'over' : 'play',
+      goal: GOAL,
+      minesPerPlayer: MINES_PER_PLAYER,
+      penalty: MINE_PENALTY,
+      maxScans: SCANS,
+      ai: G.ai,
+      you: G.you,
+      cpu: G.cpu,
+      yourMines: G.yourMines.slice(),
+      cpuMinesLeft: G.cpuMines.length,
+      cpuMinesRevealed: over ? G.cpuMines.slice() : [],
+      booms: G.booms.slice(),
+      winner: G.winner,
+      turn: G.turn,
+      scans: G.scans,
+      scanMines: scanMines,
+      scanSafe: scanSafe,
+      streak: G.streak,
+      bestStreak: G.bestStreak,
+      hitsDealt: G.hitsDealt,
+      hitsTaken: G.hitsTaken,
+      events: events,
+      round: round || []
+    };
+    if (over) out.result = scoreOf(G);
+    return out;
+  }
+
+  function isInt(v) { return typeof v === 'number' && isFinite(v) && Math.floor(v) === v; }
+
+  function doNew(input) {
+    var raw = (input && input.mines) || [];
+    var seen = {}, mines = [], i, m;
+    if (Array.isArray(raw)) {
+      for (i = 0; i < raw.length; i++) {
+        m = raw[i];
+        if (isInt(m) && m >= 1 && m <= GOAL - 1) seen[m] = m;
+      }
+    }
+    for (var key in seen) if (Object.prototype.hasOwnProperty.call(seen, key)) mines.push(seen[key]);
+    if (mines.length !== MINES_PER_PLAYER) return {__error: 'pick_mines'};
+    var ai = ((input && input.ai) === 'random') ? 'random' : 'smart';
+    mines.sort(function (a, b) { return a - b; });
+    G = {
+      you: 0, cpu: 0, yourMines: mines, cpuMines: cpuPickMines(ai),
+      booms: [], winner: null, turn: 1,
+      ai: ai, hist: [], cpuSafe: [],
+      scans: SCANS, scanned: {},
+      streak: 0, bestStreak: 0, hitsDealt: 0, hitsTaken: 0
+    };
+    return publicState([{t: 'start'}]);
+  }
+
+  function doScan(input) {
+    var step = (input && input.step);
+    if (G === null || G.winner !== null || !isInt(step) || step < 1 || step > GOAL - 1
+        || G.scans <= 0 || Object.prototype.hasOwnProperty.call(G.scanned, step)) {
+      return {__error: 'invalid_move'};
+    }
+    var isMine = G.cpuMines.indexOf(step) !== -1;
+    G.scans--;
+    G.scanned[step] = isMine;
+    return publicState([{t: 'scan', step: step, mine: isMine}]);
+  }
+
+  function doPlay(input) {
+    var hand = (input && input.hand);
+    if (G === null || G.winner !== null || [1, 2, 3].indexOf(hand) === -1) {
+      return {__error: 'invalid_move'};
+    }
+    var theirs = cpuChooseHand(G);         // decided BEFORE looking at hand
+    G.hist.push(hand);
+    if (G.hist.length > 40) G.hist = G.hist.slice(-40);
+
+    var round = {you: hand, cpu: theirs, youJp: HANDS[hand].jp,
+                 cpuJp: HANDS[theirs].jp, result: 'draw', moves: []};
+    var events = [], h, from, r;
+    if (hand === theirs) {
+      events.push({t: 'draw'});
+    } else if (beats(hand, theirs)) {
+      h = HANDS[hand];
+      round.result = 'win';
+      events.push({t: 'win', who: 'you', word: h.word, steps: h.steps});
+      from = G.you;
+      r = advance(from, h.steps, G.cpuMines, G.booms);
+      G.you = r.pos;
+      G.streak++;
+      G.bestStreak = Math.max(G.bestStreak, G.streak);
+      if (r.boom) {
+        G.hitsDealt++;
+        events.push({t: 'boom', who: 'you', landed: r.landed, final: r.pos});
+      }
+      round.moves.push({who: 'you', from: from, steps: h.steps, landed: r.landed,
+                        boom: r.boom, final: r.pos, chars: h.chars, word: h.word});
+      G.turn++;
+    } else {
+      h = HANDS[theirs];
+      round.result = 'lose';
+      events.push({t: 'win', who: 'cpu', word: h.word, steps: h.steps});
+      from = G.cpu;
+      r = advance(from, h.steps, G.yourMines, G.booms);
+      G.cpu = r.pos;
+      G.streak = 0;
+      if (r.boom) {
+        G.hitsTaken++;
+        events.push({t: 'boom', who: 'cpu', landed: r.landed, final: r.pos});
+        G.cpuSafe.push(r.landed);          // mine consumed -> step now known safe
+      } else if (r.pos < GOAL) {
+        G.cpuSafe.push(r.pos);             // landed fine -> known safe
+      }
+      round.moves.push({who: 'cpu', from: from, steps: h.steps, landed: r.landed,
+                        boom: r.boom, final: r.pos, chars: h.chars, word: h.word});
+      G.turn++;
+    }
+    if (G.you >= GOAL) { G.winner = 'you'; events.push({t: 'end', winner: 'you'}); }
+    else if (G.cpu >= GOAL) { G.winner = 'cpu'; events.push({t: 'end', winner: 'cpu'}); }
+    return publicState(events, round);
+  }
+
+  function handle(action, body) {
+    switch (action) {
+      case 'state': return publicState();
+      case 'new':   return doNew(body);
+      case 'reset': G = null; return publicState();
+      case 'scan':  return doScan(body);
+      case 'play':  return doPlay(body);
+      default:      return {__error: 'unknown'};
+    }
+  }
+
+  window.GlicoEngine = {handle: handle};
+})();
+</script>
+
+<script>
 (() => {
   'use strict';
   const $ = (id) => document.getElementById(id);
@@ -589,14 +915,8 @@
   async function api(action, body) {
     $('err').textContent = '';
     try {
-      const res = await fetch('?action=' + action, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(body || {}),
-        credentials: 'same-origin'
-      });
-      const data = await res.json();
-      if (!res.ok) { const ge = new Error(errText(data.error)); ge.isGlico = true; throw ge; }
+      const data = window.GlicoEngine.handle(action, body || {});
+      if (data && data.__error) { const ge = new Error(errText(data.__error)); ge.isGlico = true; throw ge; }
       return data;
     } catch (e) {
       $('err').textContent = e.isGlico ? e.message : t('err_request');
